@@ -7,9 +7,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # FTP/SSH details from .env and script context
-FTP_HOST = 'ajken.mycafe24.com'
-FTP_USER = 'ajken'
-FTP_PASS = os.getenv('GOOGLE_PASSWORD', 'dksdlsghl62@')
+FTP_HOST = os.getenv('FTP_HOST', 'ajken.mycafe24.com')
+FTP_USER = os.getenv('FTP_USER', 'ajken')
+FTP_PASS = os.getenv('FTP_PASSWORD') or os.getenv('GOOGLE_PASSWORD', '')
 PAGE_ID = 2184
 ASSET_BASE_URL = 'https://ajken.mycafe24.com/wp-content/uploads/dashboard'
 

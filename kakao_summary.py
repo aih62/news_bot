@@ -12,9 +12,9 @@ load_dotenv(override=True)
 
 # ================= CONFIGURATION =================
 # 환경 변수에서 가져오되, 비어있거나 '/'만 있는 경우 기본값 사용
-WP_SITE_URL = os.getenv("WP_SITE_URL", "https://ajken.mycafe24.com")
+WP_SITE_URL = os.getenv("WP_SITE_URL", "https://ajken.uk")
 if not WP_SITE_URL or WP_SITE_URL.strip() == "":
-    WP_SITE_URL = "https://ajken.mycafe24.com"
+    WP_SITE_URL = "https://ajken.uk"
 WP_SITE_URL = WP_SITE_URL.rstrip('/')
 KAKAO_TOKEN_JSON = os.getenv("KAKAO_TOKEN_JSON") # JSON string from GitHub Secrets
 REST_API_KEY = os.getenv("KAKAO_REST_API_KEY")

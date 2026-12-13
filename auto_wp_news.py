@@ -31,7 +31,7 @@ WP_APP_PASSWORD = os.getenv("WP_APP_PASSWORD")
 # WP_SITE_URL 설정
 WP_SITE_URL = os.getenv("WP_SITE_URL")
 if not WP_SITE_URL:
-    WP_SITE_URL = "https://ajken.mycafe24.com"
+    WP_SITE_URL = "https://ajken.uk"  # 2026-12-13 도메인 변경(구 ajken.mycafe24.com)
 WP_SITE_URL = WP_SITE_URL.rstrip("/")
 
 # 중복 비교에 쓸 과거 게시물의 기간(일). 수집 창 최대치(72시간)와 맞춘다.
@@ -43,7 +43,7 @@ SITE_TZ_OFFSET_SEC = 9 * 3600
 #  ※ 기존 5680은 삭제되어 404 → featured_media=0(이미지 없음)으로 폴백되던 문제를 수정.
 #    반드시 미디어 라이브러리에 실제 존재하는 ID를 유지할 것.
 GUARANTEED_MEDIA_ID = 3199
-DEFAULT_IMAGE_URL = "https://ajken.mycafe24.com/wp-content/uploads/2026/03/news_img_1773008245.jpg"
+DEFAULT_IMAGE_URL = "https://ajken.uk/wp-content/uploads/2026/03/news_img_1773008245.jpg"
 
 # 공통 헤더
 COMMON_HEADERS = {

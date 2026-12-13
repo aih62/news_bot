@@ -18,7 +18,7 @@ import json
 from pathlib import Path
 
 # ── 설정 ──────────────────────────────────────────────────────────
-WP_URL      = 'https://ajken.mycafe24.com'
+WP_URL      = 'https://ajken.uk'  # 2026-12-13 도메인 변경. FTP_HOST는 카페24 호스트명 유지
 WP_USER     = 'inhoe.an@gmail.com'
 WP_PASS     = 'ISPe NJZf FCSb Qwh3 MPf2 ZPds'
 PAGE_ID     = 2184   # 시장현황 페이지

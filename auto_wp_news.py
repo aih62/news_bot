@@ -35,7 +35,14 @@ if not WP_SITE_URL:
 WP_SITE_URL = WP_SITE_URL.rstrip("/")
 
 # 중복 비교에 쓸 과거 게시물의 기간(일). 수집 창 최대치(72시간)와 맞춘다.
+#  URL slug 토큰으로 후보를 거르는 단계(get_rss_news)와 선정 프롬프트가 이 창을 쓴다.
 RECENT_COMPARE_DAYS = 3
+# 사건 단위 중복 판정(_find_duplicate_event)에 쓸 기간(일).
+#  (2026-12-13 점검: 11-30~12-13 게시 126건에서 같은 사건 재게시 8쌍. Aikido 투자
+#   12-05/12-08, 다이이치생명 12-05/12-08, CrowdStrike-Zscaler 12-01/12-05처럼 3일
+#   창 밖에서 다시 실린 경우가 절반이었다.) slug 토큰 필터까지 7일로 넓히면 서로
+#   다른 사건이 묶여 후보가 과도하게 줄 수 있어, 넓은 창은 사건 판정에만 쓴다.
+EVENT_DEDUP_DAYS = 7
 # WP REST의 after 파라미터는 사이트 시간 기준으로 해석된다(이 사이트는 gmt_offset=9).
 SITE_TZ_OFFSET_SEC = 9 * 3600
 
@@ -206,12 +213,15 @@ def normalize_url(url):
     return u.lower()
 
 
-def get_recent_posts_info():
-    """워드프레스에서 최근 포스팅된 글의 제목과 본문 내 출처 URL을 가져옵니다 (중복 방지용).
+def get_recent_posts(days=EVENT_DEDUP_DAYS):
+    """최근 days일의 게시물을 가져온다(중복 방지용). 보류된 임시저장(draft) 글도 포함한다.
+
+    각 항목: {"title", "ts"(게시 시각, UTC epoch), "urls"(본문 링크 정규화 집합), "lead"(부제)}
 
     제목은 매 실행마다 AI가 새로 생성하므로 식별자로 부적합합니다. 따라서 본문에 포함된
     원본 기사 URL(`<a href='...' target='_blank'>매체명</a>`)을 정규화하여 별도로 수집해,
     같은 기사가 다시 포스팅되는 것을 URL 기준으로 차단합니다.
+    보류 글을 빼면 다음 날 같은 사건이 다시 선정되어 또 보류되므로 함께 가져온다.
     """
     print("최근 포스팅된 뉴스 제목/출처 확인 중...")
     endpoint = f"{WP_SITE_URL}/wp-json/wp/v2/posts"
@@ -222,25 +232,47 @@ def get_recent_posts_info():
     #  (2026-10-20 실측: 하루 10건일 때 30개는 3일치였는데, 하루 3~4건으로 줄자
     #   30개가 5일치를 덮어 닷새 전 사건까지 중복으로 걸러냈다.
     #   10-18 9건 -> 10-19 4건 -> 10-20 3건의 가속이 이 모양과 맞는다.)
-    cutoff = time.time() - RECENT_COMPARE_DAYS * 86400
+    cutoff = time.time() - days * 86400
     since = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(cutoff + SITE_TZ_OFFSET_SEC))
-    params = {"per_page": 100, "status": "publish", "after": since}
-    titles, source_urls = [], set()
+    params = {"per_page": 100, "status": "publish,draft", "after": since,
+              "_fields": "title,content,date_gmt"}
+    posts_out = []
     try:
         res = session.get(endpoint, auth=auth, params=params, timeout=20, verify=False)
-        if res.status_code == 200:
-            posts = res.json()
-            for post in posts:
-                titles.append(html.unescape(post['title']['rendered']))
-                content_html = post.get('content', {}).get('rendered', '') or ''
-                for href in re.findall(r"href=['\"]([^'\"]+)['\"]", content_html):
-                    if href.startswith("http"):
-                        source_urls.add(normalize_url(href))
-            print(f"  -> 최근 {RECENT_COMPARE_DAYS}일치({since} 이후) 포스트 {len(titles)}개 "
-                  f"로드 완료 (출처 URL {len(source_urls)}개 추출).")
-            return titles, source_urls
+        if res.status_code != 200:
+            print(f"  -> 최근 포스트 조회 실패 (HTTP {res.status_code})")
+            return posts_out
+        for post in res.json():
+            content_html = post.get('content', {}).get('rendered', '') or ''
+            urls = {normalize_url(h) for h in re.findall(r"href=['\"]([^'\"]+)['\"]", content_html)
+                    if h.startswith("http")}
+            sub = re.search(r"<h3>(.*?)</h3>", content_html, re.S)
+            try:
+                ts = calendar.timegm(time.strptime(post.get("date_gmt", "")[:19], "%Y-%m-%dT%H:%M:%S"))
+            except ValueError:
+                ts = time.time()
+            posts_out.append({
+                "title": html.unescape(post['title']['rendered']),
+                "ts": ts,
+                "urls": urls,
+                "lead": html.unescape(re.sub(r"<[^>]+>", "", sub.group(1))).strip() if sub else "",
+            })
+        print(f"  -> 최근 {days}일치({since} 이후) 포스트 {len(posts_out)}개 로드 완료(보류 글 포함).")
     except Exception as e:
         print(f"최근 포스트 정보 가져오기 실패: {e}")
+    return posts_out
+
+
+def get_recent_posts_info(recent_posts=None):
+    """최근 RECENT_COMPARE_DAYS일 게시물의 (제목 목록, 출처 URL 집합)을 반환한다.
+
+    recent_posts(get_recent_posts 결과)를 넘기면 다시 조회하지 않고 거기서 자른다."""
+    if recent_posts is None:
+        recent_posts = get_recent_posts(RECENT_COMPARE_DAYS)
+    cutoff = time.time() - RECENT_COMPARE_DAYS * 86400
+    window = [p for p in recent_posts if p["ts"] >= cutoff]
+    titles = [p["title"] for p in window]
+    source_urls = set().union(*(p["urls"] for p in window)) if window else set()
     return titles, source_urls
 
 def get_image_from_webpage(url):
@@ -349,6 +381,36 @@ _LOW_QUALITY_DOMAINS = (
     "lawfuel.com", "prnewswire.com", "businesswire.com", "globenewswire.com",
     "einpresswire.com", "accesswire.com", "newsfilecorp.com", "openpr.com",
 )
+
+
+# 사건을 직접 취재하지 않고 다른 보도를 재가공하는 출처(투자정보 플랫폼, 출처를
+#  밝히지 않는 자동 집계·AI 생성 사이트). 이 원고를 근거로 쓰면 원 보도에 없는 수치·
+#  시점이 섞이거나 지난 사건이 새 사건처럼 들어온다.
+#  (2026-12-13 점검: 126건 중 14건. hoodline.com 원고로 2024년에 이미 거부된
+#   캘리포니아 SB 1047을 2026-12-07에 계류 중인 법안처럼 게시했고(9710),
+#   tradingview.com의 MarketBeat 투자 논평으로 인수 기사를 다시 썼다(9662).)
+#  카테고리 단위가 아니라 확인된 도메인만 적는다. 같은 플랫폼의 공시·보도자료까지
+#  막지 않도록 범위를 좁게 유지한다.
+_SECONDARY_SOURCE_DOMAINS = (
+    "tradingview.com", "stocktwits.com", "scanx.trade", "finance.biggo.com", "streetinsider.com",
+    "wisevoter.com", "mlq.ai", "hoodline.com", "techritual.com", "iari.site", "blockonomi.com",
+)
+
+
+def _source_block_reason(url):
+    """생성 근거로 쓰면 안 되는 출처면 사유 문자열을, 아니면 None을 반환한다.
+
+    구글 뉴스 링크는 생성 단계에서야 원문 주소로 풀리므로, 수집 단계의 도메인 필터
+    (_is_non_news)를 지나친 보도자료 배포망도 여기서 다시 거른다.
+    (12-08 prnewswire 9712, 12-12 businesswire 9800이 그렇게 게시됐다.)"""
+    host = urlparse(str(url)).netloc.lower()
+    if not host:
+        return None
+    if any(host == d or host.endswith("." + d) for d in _LOW_QUALITY_DOMAINS):
+        return f"보도자료 배포망({host})"
+    if any(host == d or host.endswith("." + d) for d in _SECONDARY_SOURCE_DOMAINS):
+        return f"재가공 출처({host})"
+    return None
 
 
 def _is_non_news(title, link=""):
@@ -826,6 +888,9 @@ def print_run_metrics():
         f"candidates={g('candidates', 0)}",
         f"selected={g('selected', 0)}",
         f"posted={g('posted', 0)}",
+        f"held={g('posted_draft', 0)}",
+        f"skipped_source={g('skipped_source', 0)}",
+        f"dup_event_post={g('dup_event_post', 0)}",
         f"dup_event={g('dup_event', 0)}",
         f"dup_signature={g('dup_signature', 0)}",
         f"dup_posted={g('dup_posted', 0)}",
@@ -1209,17 +1274,22 @@ _WRITING_GUIDE = """[작성 가이드라인 - 엄격 준수]
     - 원문에서 확인되는 구체 사실(누가·언제·무엇을·얼마나)로 반드시 채울 것.
   - [기사 지칭 금지 — 필수]: 독자는 원문을 읽지 않으므로 "원문은", "기사에는", "같은 기사에서", "기사에 인용된" 등 기사 자체를 가리키는 표현으로 문장을 시작하거나 서술하지 말 것. 사실을 주체(기업·기관·인물)를 주어로 삼아 직접 단언할 것. (금지 예: "기사에는 Flock의 코칭 자료가 담겨 있다." / 허용 예: "Flock의 코칭 자료는 시의원에게 비공개 사전 브리핑을 하도록 지시한다.")
   - [지시문 노출 금지 — 필수]: 이 지침에 쓰인 표현("90~115자", "최소 2개 숫자", "불릿", "정량 데이터", "가이드라인" 등)을 결과물 문장에 절대 포함하지 말 것. 작성 규칙은 결과물에 드러나서는 안 되며, 독자에게는 완성된 분석문만 보여야 한다.
-  - [해석의 출처 귀속 — 필수]: 사건의 의미·전망·권고는 원문에 등장하는 취재원·기관의 발언으로 귀속해 전달할 것. **6개 불릿 중 최소 1개는 반드시 이 귀속 형태로 쓸 것이며, 6개가 모두 직접 단언이면 불합격이다.** ("보안업계 관계자는 ~라고 지적했다", "ENISA는 ~라고 권고했다", "GTIG는 ~라고 전망했다")
+  - [해석의 출처 귀속 — 필수]: 원문에 취재원·기관의 판단(의미·전망·권고)이 있으면 그 발언으로 귀속해 전달할 것. ("ENISA는 ~라고 권고했다", "GTIG는 ~라고 전망했다")
     - 귀속하면 누가 그렇게 판단했는지가 남아 분석의 책임 소재가 분명해지고, 원문에 없는 처방을 만들어 넣을 여지가 줄어든다.
-    - 원문에 그런 발언이 없을 때만 자체 분석으로 서술한다.
-  - [처방의 위치 — 필수]: "정부는 ~해야 한다", "~을 의무화해야 한다" 같은 행동 처방은 <blockquote> 전문가 코멘트에만 둘 것. 마지막 불릿은 처방이 아니라 '이 사건이 한국 산업·정책에 미치는 영향'을 사실 기반으로 분석한다.
+    - **[가짜 귀속 금지 — 가장 심각한 오류]**: 원문에 없는 판단을 원문 속 기업·기관·연구진의 말처럼 쓰지 말 것. 귀속하는 주체와 내용이 모두 원문에서 확인돼야 한다. 원문에 그런 발언이 없으면 귀속하지 말고 사실만 서술한다.
+    - **한국 함의는 귀속하지 말 것**: 원문이 한국을 직접 다루지 않는 한, 마지막 불릿의 한국 관련 판단은 이 매체의 분석이다. "CloudSEK 분석은 한국 기업도 ~을 보여준다"처럼 해외 출처가 한국에 대해 판단한 것처럼 쓰면 불합격이다.
+    - 발표 주체가 다른 두 내용을 한 주체의 말로 합치지 말 것(예: 회사의 내부 조치와 CEO가 업계·정부에 한 제안은 구분한다).
+  - [처방의 위치 — 필수]: "정부는 ~해야 한다", "~을 의무화해야 한다" 같은 행동 처방은 마지막의 '편집자 시각' 단락에만 둘 것. 마지막 불릿은 처방이 아니라 '이 사건이 한국 산업·정책에 미치는 영향'을 사실 기반으로 분석한다.
     - **불릿에서 '~해야 한다'로 끝나면 불합격이다.** 단, 원문 취재원의 권고를 전달하는 경우는 귀속하면 허용된다("ENISA는 ~해야 한다고 권고했다").
   - [인과관계 서술]: "[실제 발생한 사건/기술 상세] -> [변화된 현상] -> [전략적/정책적 의미]" 순으로 완결.
   - [추상 표현 지양]: '혁신적', '상당한 영향', '기대됨' 대신 구체적 메커니즘·정책 근거로 서술.
   - 모든 문장은 '~다', '~하다', '~이다' 등 격식 있는 서술형 어미로 종결.
   - 출처 번호([1], [web:1] 등) 및 인용 표시는 절대 포함하지 말 것.
-- [전문가 코멘트]: <blockquote> 사용. 정책 담당자를 위한 행동 권고를 포함해 100자 내외.
-- [주요 용어 설명]: 전문가 코멘트 아래에 별도의 <p>로 구성. 형식: <strong>주요 용어:</strong> 용어(의미), 용어(의미)
+- [편집자 시각]: 이 매체의 의견임을 밝힌 일반 단락. 형식: <p><strong>편집자 시각:</strong> …</p>
+  - <blockquote>를 쓰지 말 것. 인용 블록은 실제 인물의 발언처럼 읽히는데, 이 단락은 누구의 발언도 아니다.
+  - '전문가', '관계자' 같은 익명 발언자를 만들어 내세우지 말 것.
+  - 정책 담당자가 이 사건에서 확인할 점을 100자 내외로 쓴다. 이 사건에서 직접 도출되는 점이 없으면 단락 전체를 생략한다.
+- [주요 용어 설명]: 편집자 시각 아래(생략했으면 불릿 목록 아래)에 별도의 <p>로 구성. 형식: <strong>주요 용어:</strong> 용어(의미), 용어(의미)
 - [HTML 태그 속성값]: 반드시 작은따옴표(')를 사용."""
 
 
@@ -1229,8 +1299,11 @@ _CONTENT_SCHEMA = {
         "title": {"type": "string"},
         "content": {"type": "string"},
         "tags": {"type": "array", "items": {"type": "string"}},
+        # 시의성 자가 확인. 원문이 새 URL로 다시 올라온 옛 사건이면 false.
+        "is_current": {"type": "boolean"},
+        "currency_note": {"type": "string"},
     },
-    "required": ["title", "content", "tags"],
+    "required": ["title", "content", "tags", "is_current", "currency_note"],
 }
 
 
@@ -1282,12 +1355,21 @@ def _build_article_prompt(candidate, src_url, source_text, retry_feedback=""):
 [대상 기사]
 - 제목: {candidate.get('title','')}
 - 출처 URL: {src_url}
+- 수집된 게시 시각: {candidate.get('published', '') or '알 수 없음'}
+- 오늘 날짜(KST): {time.strftime('%Y-%m-%d', time.gmtime(time.time() + SITE_TZ_OFFSET_SEC))}
 
 {source_block}
+[날짜와 현재 상태 확인 — 작성 전에 반드시]
+- 이 사건이 실제로 언제 일어났는지(발표일·발생일)와 지금 어떤 상태인지(계획·협상·계류·서명·거부·완료·철회)를 먼저 확인하십시오. 원문에 나오는 일정·시한이 오늘 날짜보다 이미 지났다면 웹에서 그 뒤의 결과를 확인하십시오.
+- 법안·소송·거래·규제 절차처럼 결과가 나는 사건은 원문만 믿지 말고, 법안 번호·사건명으로 웹에서 '최종 결과'를 반드시 검색하십시오.
+- 재가공 사이트가 몇 달·몇 년 전 사건을 새 URL로 다시 올리는 일이 있습니다. 확인 결과 이미 끝났거나 결과가 나온 옛 사건이면 is_current를 false로 하고 currency_note에 실제 시점과 결과를 쓰십시오(예: "2024-09-29 주지사 거부로 종결된 SB 1047").
+- 원문이 '계획'·'협상'·'추정'으로 쓴 것을 '도입했다'·'합의했다'·'확인됐다'처럼 확정형으로 바꾸지 마십시오.
+- 보도일을 사건일처럼 쓰지 마십시오. 사건일이 원문에 없으면 날짜를 생략하십시오.
+
 [서술 지침 — 매우 중요]
 - [길이 최우선] 각 불릿은 반드시 90~115자로 쓰고 절대 130자를 넘기지 마십시오. 원문 정보가 많아도 핵심 사실만 남기고 나머지는 과감히 생략하십시오. 길이 초과는 정보 부족보다 더 심각한 문제입니다.
 - [전수 열거 불릿] 피해 대상·적용 대상·영향 제품이 3개 이상 식별되면 3번째 불릿을 그 대상의 전수 열거에 쓰고, 이 불릿에만 150~220자를 허용합니다. 범주별로 묶어 범주 안에서는 가운뎃점(·)으로 연결하고 쉼표는 범주 사이에만 쓰십시오. 열거 대상이 3개 미만이면 이 불릿을 배경·파급으로 쓰고 일반 길이를 지키십시오.
-- [해석은 귀속] 의미·전망·권고는 원문의 취재원·기관 발언으로 귀속해 전달하십시오("~관계자는 ~라고 지적했다"). 원문에 그런 발언이 없을 때만 자체 분석으로 쓰고, "정부는 ~해야 한다" 같은 행동 처방은 전문가 코멘트에만 두십시오.
+- [해석은 귀속] 원문에 취재원·기관의 판단이 있으면 그 발언으로 귀속해 전달하십시오("ENISA는 ~라고 권고했다"). 원문에 없는 판단을 원문 속 기업·기관의 말처럼 쓰는 것은 가장 심각한 오류이며, 한국에 대한 판단은 어떤 해외 출처에도 귀속하지 마십시오. "정부는 ~해야 한다" 같은 행동 처방은 편집자 시각 단락에만 두십시오.
 - [흐름 연결] 6개 불릿은 발단 → 경위 → 수치 → 영향 범위 → 파급 → 한국 함의 순으로, 앞 불릿이 뒤 불릿의 전제가 되게 쓰십시오. 연결은 핵심 주체·제품명·수치를 여러 불릿에 다시 등장시켜 만드십시오.
 - 연결어('이에 따라'·'그 결과')는 관계를 한 번 짚어 줘야 할 때만 쓰고, 문맥으로 분명하면 생략하십시오. 모든 불릿 앞에 습관적으로 붙이지 마십시오. 가리키는 바 없는 연결어는 분절을 가리는 것이며, 연결어를 붙이느라 사실을 줄여 70자 아래로 떨어뜨리지도 마십시오.
 - [한 불릿 한 문장] 각 불릿은 마침표가 하나인 한 문장으로 쓰십시오. 하나의 사실을 주절로 세우고, 나머지는 연결어미(~며, ~고, ~자, ~는데, ~만큼)·관형절(~하는 X, ~인 X)·인용 통합(~라고 분석했다)으로 주절에 붙이십시오.
@@ -1302,12 +1384,14 @@ def _build_article_prompt(candidate, src_url, source_text, retry_feedback=""):
 - 팩트 대신 "~라는 정량적 근거다", "~이 기사의 핵심이다" 같은 자기지시 문장으로 분량을 채우는 것은 불합격 사유입니다.
 - 각 불릿은 문법적으로 완결된 한 문장이어야 합니다. 쉼표로 두 절을 잇는 비문("~밝혔다, 이는 ~")을 쓰지 마십시오.
 {retry_block}
-아래 세 필드를 생성하십시오.
+아래 다섯 필드를 생성하십시오.
 - title: 위 '대상 기사'의 원문 제목이 말하는 사실을 충실히 옮긴 한국어 헤드라인(60자 이내).
   원문에 없는 내용을 넣지 말고, 특히 **'한국·국내·정부·공공'을 제목에 붙이지 마십시오**(원문이 실제로 한국을 다루는 경우만 예외).
-  한국에 대한 함의는 본문 마지막 불릿과 전문가 코멘트에서 다루십시오.
-- content: <h3>서브헤드라인</h3><ul><li>…6개(발단·경위·수치·영향범위·파급·한국함의 순서), 각 90~115자이고 전수 열거 불릿만 150~220자이며 마침표는 모두 1개…</li></ul><blockquote>전문가 코멘트</blockquote><p><strong>주요 용어:</strong> 용어(의미), 용어(의미)</p> 형식의 HTML 문자열. **출처(<a>) 링크 줄은 넣지 마십시오(시스템이 자동으로 추가합니다).**
+  한국에 대한 함의는 본문 마지막 불릿과 편집자 시각에서 다루십시오.
+- content: <h3>서브헤드라인</h3><ul><li>…6개(발단·경위·수치·영향범위·파급·한국함의 순서), 각 90~115자이고 전수 열거 불릿만 150~220자이며 마침표는 모두 1개…</li></ul><p><strong>편집자 시각:</strong> …(생략 가능)</p><p><strong>주요 용어:</strong> 용어(의미), 용어(의미)</p> 형식의 HTML 문자열. <blockquote>는 쓰지 마십시오. **출처(<a>) 링크 줄은 넣지 마십시오(시스템이 자동으로 추가합니다).**
 - tags: 핵심 키워드 5개.
+- is_current: 위 '날짜와 현재 상태 확인' 결과 이 사건이 지금 보도할 만한 현재 사건이면 true, 이미 결과가 나온 옛 사건의 재가공이면 false.
+- currency_note: 사건의 실제 시점과 현재 상태를 한 줄로(예: "2026-12-03 발표, 투자 완료" / "2027-02 도입 계획, 미도입").
 """
 
 
@@ -1444,11 +1528,12 @@ def _inspect_title(title, body=""):
     return reasons
 
 
-def _inspect_article_quality(body):
+def _inspect_article_quality(body, source_text=None):
     """생성된 HTML 본문의 정보 밀도를 검사해 불합격 사유 목록을 반환한다.
 
     반환값이 빈 리스트이면 합격. 사유가 있으면 호출부가 그 문구를 그대로
-    재생성 프롬프트에 넣어 모델에 무엇이 부족했는지 알린다."""
+    재생성 프롬프트에 넣어 모델에 무엇이 부족했는지 알린다.
+    source_text를 주면 원문에 취재원 발언이 있을 때만 귀속을 요구한다."""
     reasons = []
     bullets = [re.sub(r"<[^>]+>", "", b).strip() for b in re.findall(r"<li>(.*?)</li>", body, re.S)]
 
@@ -1520,9 +1605,15 @@ def _inspect_article_quality(body):
             f"나열은 가운뎃점(·)으로 묶고 덜 중요한 사실을 버리십시오."
         )
 
-    # [출처 귀속] 6개 중 최소 1개는 취재원·기관 발언으로 귀속해야 한다.
+    # [출처 귀속] 원문에 취재원 발언이 있으면 최소 1개는 그 발언으로 귀속해야 한다.
     #  전부 직접 단언이면 원문에 없는 판단을 우리가 내리는 구조가 된다.
-    if bullets and not any(_ATTRIBUTION_PAT.search(b) for b in bullets):
+    #  단, 원문에 발언이 없거나 원문을 확보하지 못했으면 요구하지 않는다. 그때 귀속을
+    #  강요하면 모델이 원문에 없는 판단을 원문 속 기업의 말로 꾸며 낸다
+    #  (2026-12-13 점검: 9611 "CloudSEK 분석은 한국 기업도 ~을 보여준다").
+    #  source_text=None은 예전 호출(원문 정보 없음)로 보고 기존처럼 요구한다.
+    needs_attribution = (source_text is None or
+                         (len(source_text) >= PARTIAL_SOURCE_LEN and _SOURCE_SPEECH_PAT.search(source_text)))
+    if bullets and needs_attribution and not any(_ATTRIBUTION_PAT.search(b) for b in bullets):
         reasons.append(
             "- 6개 불릿 어디에도 출처 귀속 표현이 없습니다. 사건의 의미·전망·권고 가운데 "
             "최소 하나는 원문에 등장하는 취재원·기관의 발언으로 귀속해 서술하십시오"
@@ -1617,6 +1708,149 @@ def _inspect_article_quality(body):
     return reasons
 
 
+# ── 게시 전 관문: 중대 사유 ───────────────────────────────────────────
+#  문체 사유(길이·연결·쉼표 등)는 재생성 피드백으로만 쓰고 게시를 막지 않는다.
+#  아래 중대 사유가 재생성 뒤에도 남으면 공개하지 않고 임시저장(draft)으로 올려
+#  사람이 확인하게 한다.
+#  (2026-12-13 점검: 자체 품질검사 통과 39/126. 불합격이어도 그대로 게시됐고,
+#   그중에는 2년 전 거부된 법안의 '계류 중' 보도(9710)와 원문에 없는 한국 판단을
+#   CloudSEK에 귀속한 글(9611)이 있었다. 재생성 채택 기준이 '사유 개수 감소'라서
+#   문체 사유 둘이 줄고 중대 사유 하나가 생겨도 새 결과가 채택될 수 있었다.)
+SEVERE_PREFIX = "[중대]"
+
+# 원문에 취재원 발언이 있는지 보는 표지. 발언이 없는 원문에 귀속을 강요하면
+#  모델이 귀속 형식만 꾸며 낸다(9611).
+_SOURCE_SPEECH_PAT = re.compile(
+    r"\b(said|says|told|according to|warned|stated|noted|wrote|explained|added|"
+    r"believes?|argued|estimated|predicted|recommended|urged)\b|[\"“”]", re.I)
+
+# 한국 판단을 이름 있는 출처에 기대는 표현("CloudSEK 분석은 한국 기업도 ~을 보여준다").
+#  '이 사례는 ~을 보여준다'처럼 이 매체가 직접 하는 추론은 잡지 않는다. 출처 이름(영문)
+#  + 분석류 명사가 주어이고, 그 뒤에 한국 언급과 귀속·제시 동사가 올 때만 잡는다.
+#  (2026-12-13 게시본 대조: '사례는 ~을 보여준다'까지 잡으면 5건 중 4건이 오탐이었다.)
+_IMPLICATION_ATTRIB_PAT = re.compile(
+    r"[A-Za-z][\w\.\-&]*(?:의)?\s?(?:분석|보고서|조사|연구|발표|경고|평가|설명)[은는이가]?\s"
+    r".{0,80}?(?:한국|국내).{0,80}?"
+    r"(?:보여준다|시사한다|보여 준다|밝혔다|지적했다|경고했다|분석했다|전망했다|강조했다)")
+
+# 귀속 문장의 주어(문두 '○○은/는/이/가' 또는 '○○에 따르면')를 잡는다.
+_ATTRIB_SUBJECT_PAT = re.compile(r"^(.{1,40}?)(?:은|는|이|가)\s|^(.{1,40}?)에 따르면")
+
+
+# 원문 속 '시한' 표현(연도 없이 월·일만 쓴 것).
+#  ("Newsom has until Sept. 30 to sign or veto" 같은 문장)
+_MONTHS = {m: i for i, m in enumerate(
+    ["january", "february", "march", "april", "may", "june", "july", "august",
+     "september", "october", "november", "december"], 1)}
+_DEADLINE_PAT = re.compile(
+    r"\b(?:until|by|before|deadline(?:\s+(?:of|is))?)\s+"
+    r"(jan|feb|mar|apr|may|jun|jul|aug|sept?|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b(?!\s*,?\s*\d{4})",
+    re.I)
+
+
+def _stale_deadline(source_text, now=None):
+    """원문에 이미 지난 시한(연도 없는 월·일)이 있으면 그 표현을, 없으면 None을 반환한다.
+
+    새 URL로 다시 올라온 옛 기사를 잡는다. 모델에게 현재 상태를 확인하라고 지시해도
+    원문을 그대로 믿었다(2026-12-13 시험: 2024년 9월 거부된 SB 1047을 12월에
+    '서명·거부 결정 대기 중'으로 판정). 그래서 결정론적으로 한 번 더 본다.
+    연도가 없으므로 오늘보다 15~180일 앞선 날짜만 '지난 시한'으로 본다. 반년 넘게
+    지난 날짜(12월 기사의 '1월 15일까지')는 내년 일정일 수 있어 제외한다."""
+    now = now or time.time()
+    today = time.gmtime(now + SITE_TZ_OFFSET_SEC)
+    for m in _DEADLINE_PAT.finditer(str(source_text)):
+        mon_key = m.group(1).lower()[:3]
+        mon = next(v for k, v in _MONTHS.items() if k.startswith(mon_key))
+        day = int(m.group(2))
+        if not 1 <= day <= 31:
+            continue
+        try:
+            when = calendar.timegm((today.tm_year, mon, day, 0, 0, 0, 0, 0, 0))
+        except (ValueError, OverflowError):
+            continue
+        days_ago = (calendar.timegm((today.tm_year, today.tm_mon, today.tm_mday, 0, 0, 0, 0, 0, 0)) - when) / 86400
+        if 15 <= days_ago <= 180:
+            return m.group(0)
+    return None
+
+
+def _inspect_severe(parsed, body, source_text="", src_url=""):
+    """게시를 보류해야 하는 중대 사유 목록을 반환한다(각 항목은 SEVERE_PREFIX로 시작).
+
+    src_url은 귀속 주체 대조에 함께 쓴다(Talos 블로그처럼 본문에 매체명이 없고
+    주소에만 있는 경우)."""
+    reasons = []
+
+    # 1) 시의성: 모델이 '날짜와 현재 상태 확인'에서 옛 사건으로 판정했다.
+    if parsed.get("is_current") is False:
+        note = str(parsed.get("currency_note", "")).strip() or "사유 미기재"
+        reasons.append(f"- {SEVERE_PREFIX} 현재 사건이 아닙니다({note}). 이미 결과가 나온 사건을 "
+                       f"새 소식처럼 쓰지 마십시오.")
+
+    bullets = [re.sub(r"<[^>]+>", "", b).strip() for b in re.findall(r"<li>(.*?)</li>", body, re.S)]
+    src = str(source_text or "")
+    src_low = src.lower()
+    has_full_source = len(src) >= PARTIAL_SOURCE_LEN
+
+    # 1-b) 원문에 이미 지난 시한이 있으면 옛 사건의 재가공일 수 있다.
+    stale = _stale_deadline(src)
+    if stale and parsed.get("is_current") is not False:
+        reasons.append(f"- {SEVERE_PREFIX} 원문의 시한 '{stale}'이 오늘 기준 이미 지났습니다. 옛 사건을 "
+                       f"다시 올린 원고일 수 있으니 이 사건의 최종 결과를 확인하십시오.")
+
+    # 2) 한국 판단의 외부 귀속: 원문이 한국을 다루지 않는데 한국 관련 판단을 출처에 기댄다.
+    if has_full_source and not re.search(r"korea|한국", src_low):
+        for b in bullets:
+            if _IMPLICATION_ATTRIB_PAT.search(b):
+                reasons.append(
+                    f"- {SEVERE_PREFIX} 원문이 한국을 다루지 않는데 한국 관련 판단을 출처에 귀속했습니다"
+                    f"(\"…{b[-60:]}\"). 한국 함의는 귀속하지 말고 이 매체의 분석으로 서술하십시오.")
+                break
+
+    # 3) 귀속 주체 확인: 영문 이름으로 쓴 귀속 주체가 원문에 전혀 없으면 만들어 낸 귀속이다.
+    #  한글 음차(크라우드스트라이크 등)는 원문과 대조할 수 없어 보지 않는다.
+    if has_full_source:
+        for b in bullets:
+            if not _ATTRIBUTION_PAT.search(b):
+                continue
+            m = _ATTRIB_SUBJECT_PAT.match(b)
+            if not m:
+                continue
+            subject = m.group(1) or m.group(2) or ""
+            names = [t for t in re.findall(r"[A-Za-z][A-Za-z0-9\.\-&]{2,}", subject)]
+            haystack = src_low + " " + str(src_url).lower()
+            if names and not any(n.lower() in haystack for n in names):
+                reasons.append(
+                    f"- {SEVERE_PREFIX} 귀속 주체 '{subject.strip()}'가 원문에 나오지 않습니다. "
+                    f"원문에서 확인되는 주체의 발언만 귀속하십시오.")
+                break
+
+    return reasons
+
+
+def _severe_count(reasons):
+    return sum(1 for r in reasons if SEVERE_PREFIX in r)
+
+
+def _normalize_editor_view(body):
+    """인용 블록으로 나온 의견 단락을 '편집자 시각' 일반 단락으로 바꾼다.
+
+    <blockquote>는 실제 인물의 발언처럼 읽히는데, 이 단락은 누구의 발언도 아니다.
+    (2026-12-13 점검: 126건 모두 발언자 없는 인용 블록이었다.) 프롬프트로 금지했지만
+    모델이 예전 형식을 낼 수 있어 게시 직전에 결정론적으로 맞춘다."""
+    def _swap(m):
+        inner = re.sub(r"</?p[^>]*>", " ", m.group(1))
+        inner = re.sub(r"^\s*(<strong>)?\s*(전문가 코멘트|전문가 의견|편집자 시각)\s*[:：]?\s*(</strong>)?\s*", "",
+                       inner.strip())
+        inner = re.sub(r"\s+", " ", inner).strip()
+        return f"<p><strong>편집자 시각:</strong> {inner}</p>" if inner else ""
+    return re.sub(r"<blockquote[^>]*>(.*?)</blockquote>", _swap, body, flags=re.S)
+
+
+class SkipArticle(Exception):
+    """이 후보로는 기사를 쓰지 않는다(재가공 출처 등). 실패가 아니라 의도된 제외다."""
+
+
 def generate_article(candidate):
     """[2단계] 선정된 기사 1건에 대해 제목/HTML본문/태그를 구조화 출력으로 생성한다.
     응답이 작아 잘림이 없고, 한 건이 실패해도 나머지 기사에는 영향이 없다(장애 격리).
@@ -1631,6 +1865,12 @@ def generate_article(candidate):
         if resolved and "news.google.com" not in urlparse(resolved).netloc.lower():
             print(f"  -> 구글 URL 원문 해제: {_source_name_from_url(resolved)}")
             src_url = resolved
+
+    # 재가공 출처·보도자료 배포망이면 쓰지 않는다(원문 주소가 풀린 뒤에야 알 수 있다).
+    block = _source_block_reason(src_url)
+    if block:
+        _stat('skipped_source')
+        raise SkipArticle(f"{block} — 원 보도가 아니라서 제외")
 
     # 원문 본문 확보(실패 시 RSS 요약으로 폴백, 둘 다 없으면 웹검색에만 의존)
     source_text = fetch_article_text(src_url)
@@ -1660,25 +1900,42 @@ def generate_article(candidate):
         return parsed
 
     def _all_reasons(p):
-        """제목과 본문을 함께 검사한다(제목의 억지 한국 함의도 재생성 사유)."""
-        body_html = str(p.get("content", ""))
-        return _inspect_title(str(p.get("title", "")), body_html) + _inspect_article_quality(body_html)
+        """중대 사유 + 제목 + 본문 문체 사유를 함께 검사한다."""
+        body_html = _normalize_editor_view(str(p.get("content", "")))
+        return (_inspect_severe(p, body_html, source_text, src_url)
+                + _inspect_title(str(p.get("title", "")), body_html)
+                + _inspect_article_quality(body_html, source_text))
+
+    def _rank(rs):
+        # 중대 사유가 적은 쪽이 우선이고, 같으면 전체 사유가 적은 쪽이 우선이다.
+        #  개수만 비교하면 문체 사유 둘이 줄고 중대 사유 하나가 새로 생긴 결과를 고르게 된다.
+        return (_severe_count(rs), len(rs))
 
     parsed = _call()
     reasons = _all_reasons(parsed)
     if reasons:
-        print(f"  -> 품질 미달로 재생성: {candidate.get('title','')[:30]} ({len(reasons)}개 사유)")
+        print(f"  -> 품질 미달로 재생성: {candidate.get('title','')[:30]} "
+              f"({len(reasons)}개 사유, 중대 {_severe_count(reasons)}개)")
         _stat('regenerated')
         try:
             retried = _call("\n".join(reasons))
-            # 재생성이 더 나빠질 수 있으므로 사유가 줄어든 경우에만 채택
-            if len(_all_reasons(retried)) < len(reasons):
-                parsed = retried
+            retried_reasons = _all_reasons(retried)
+            # 재생성이 더 나빠질 수 있으므로 나아진 경우에만 채택
+            if _rank(retried_reasons) < _rank(reasons):
+                parsed, reasons = retried, retried_reasons
         except Exception as e:
             print(f"  -> 재생성 실패, 1차 결과 사용: {e}")
 
+    # 재생성 뒤에도 남은 중대 사유는 공개하지 않고 보류(draft)한다.
+    hold_reasons = [r for r in reasons if SEVERE_PREFIX in r]
+    if hold_reasons:
+        _stat('held')
+        print(f"  -> [보류] 중대 사유 {len(hold_reasons)}개로 임시저장 예정: {candidate.get('title','')[:30]}")
+        for r in hold_reasons:
+            print(f"       {r}")
+
     title = str(parsed["title"]).strip()
-    body = str(parsed["content"]).strip()
+    body = _normalize_editor_view(str(parsed["content"]).strip())
     tags = [str(t).strip() for t in (parsed.get("tags") or []) if str(t).strip()][:5]
     # 출처 줄은 정확한 URL로 프로그램에서 부착(모델의 URL 환각 차단)
     src_name = candidate.get("source_name") or _source_name_from_url(src_url)
@@ -1690,6 +1947,8 @@ def generate_article(candidate):
         "image_url": candidate.get("rss_image") or "",
         "source_url": src_url,
         "source_name": src_name,
+        "hold_reasons": hold_reasons,
+        "currency_note": str(parsed.get("currency_note", "")).strip(),
     }
 
 
@@ -1731,6 +1990,8 @@ def analyze_news_with_perplexity(news_list, recent_titles, recent_urls=None):
                 # 인증·쿼터 오류는 남은 건도 전부 실패한다. 건별 격리 대상이 아니다.
                 auth_error = e
                 print(f"  -> [{done}/{total}] 인증/쿼터 오류: {e}")
+            except SkipArticle as e:
+                print(f"  -> [{done}/{total}] 제외: {label} ({e})")
             except Exception as e:
                 print(f"  -> [{done}/{total}] 본문 생성 실패(건너뜀): {label} ({e})")
 
@@ -1739,9 +2000,83 @@ def analyze_news_with_perplexity(news_list, recent_titles, recent_urls=None):
 
     results = [a for a in slots if a]
     _stat('selected', len(results))
-    _stat('gen_failed', total - len(results))
+    # 출처 때문에 의도적으로 뺀 건은 생성 실패로 세지 않는다.
+    _stat('gen_failed', total - len(results) - RUN_STATS.get('skipped_source', 0))
     print(f"최종 {len(results)}개 기사 생성 완료.")
     return results
+
+
+_DUP_EVENT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "duplicate_of": {"type": "integer"},
+        "new_facts": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["duplicate_of", "new_facts", "reason"],
+}
+
+
+def _article_lead(content_html):
+    """부제와 첫 불릿을 한 줄로 뽑는다(사건 비교용)."""
+    sub = re.search(r"<h3>(.*?)</h3>", content_html, re.S)
+    first = re.search(r"<li>(.*?)</li>", content_html, re.S)
+    parts = [re.sub(r"<[^>]+>", "", m.group(1)).strip() for m in (sub, first) if m]
+    return " / ".join(p for p in parts if p)
+
+
+def _find_duplicate_event(article, recent_events):
+    """생성된 기사가 최근 게시물과 같은 사건인지 판정한다.
+
+    recent_events: [{"title", "lead"}] (최근 EVENT_DEDUP_DAYS일 게시물 + 이번 실행 게시분)
+    반환: (같은 사건의 recent_events 인덱스 또는 -1, 새 사실 여부, 사유)
+
+    제목·URL 토큰 비교는 매체·표현·음차가 바뀐 재보도를 놓친다('Perplexity'와
+    '퍼플렉시티', 'Zscaler'와 '지스케일러'). 40개 후보를 한 번에 고르는 선정 프롬프트에도
+    중복 제외 지시가 있지만 지켜지지 않았다(2026-12-13 점검: 2주간 8쌍). 그래서 기사
+    한 건씩 좁은 질문으로 따로 묻는다. 판정에 실패하면 중복이 아닌 것으로 보고 진행한다."""
+    if not recent_events:
+        return -1, False, ""
+    listing = "\n".join(f"{i}. {e['title']}" + (f" — {e['lead'][:120]}" if e.get('lead') else "")
+                        for i, e in enumerate(recent_events))
+    prompt = f"""아래 '새 기사'가 '최근 게시물' 가운데 하나와 같은 사건을 다루는지 판정하십시오.
+
+[같은 사건의 기준]
+- 같은 발표·사고·보고서·거래·법안·연구 결과가 기사의 중심이면 같은 사건입니다. 매체·제목 표현·외국어 표기(예: Zscaler/지스케일러, Perplexity/퍼플렉시티)가 달라도 같습니다.
+- 같은 기업이나 같은 주제(예: AI 공격, 양자내성암호)를 다뤘다는 것만으로는 같은 사건이 아닙니다. 중심 사건이 다르면 다른 사건입니다.
+
+[새 사실의 기준]
+- 같은 사건이라도 새 기사의 중심이 최근 게시물에 없는 후속 사실(새 피해 범위, 패치·조치, 당국 대응, 거래 완료 같은 상태 변화, 새로 공개된 수치)이면 new_facts를 true로 하십시오.
+- 같은 발표를 다른 매체가 다시 쓴 것이거나 배경 수치만 다르면 false입니다.
+
+[새 기사]
+- 제목: {article.get('title', '')}
+- 요지: {_article_lead(str(article.get('content', '')))}
+
+[최근 게시물]
+{listing}
+
+같은 사건이 없으면 duplicate_of를 -1로 하십시오. reason에는 판정 근거를 한 줄로 쓰십시오."""
+    data = {
+        "model": "sonar-pro",
+        "messages": [
+            {"role": "system", "content": "뉴스 데스크의 중복 기사 판정자입니다. 반드시 지정된 JSON 스키마로만 답합니다."},
+            {"role": "user", "content": prompt},
+        ],
+        "max_tokens": 300,
+        "response_format": {"type": "json_schema", "json_schema": {"schema": _DUP_EVENT_SCHEMA}},
+    }
+    try:
+        parsed = _parse_lenient(_pplx_chat(data, timeout=60))
+        idx = int(parsed.get("duplicate_of", -1))
+        if not 0 <= idx < len(recent_events):
+            return -1, False, ""
+        return idx, bool(parsed.get("new_facts")), str(parsed.get("reason", "")).strip()
+    except PerplexityAuthError:
+        raise
+    except Exception as e:
+        print(f"  -> 사건 중복 판정 실패(중복 아님으로 진행): {e}")
+        return -1, False, ""
 
 
 def upload_media_from_url(image_url):
@@ -1819,8 +2154,15 @@ def get_or_create_term(taxonomy, name):
     return None
 
 def post_to_wordpress(news_data, original_news_list):
-    """뉴스를 워드프레스에 포스팅합니다. (FIFU 외부 이미지 연동 방식)"""
-    print(f"--- 포스팅 시도: {news_data['title']} ---")
+    """뉴스를 워드프레스에 포스팅합니다. (FIFU 외부 이미지 연동 방식)
+
+    news_data['hold_reasons']가 있으면 공개하지 않고 임시저장(draft)으로 올린다.
+    반환: 'publish' / 'draft'(성공한 상태) 또는 None(실패).
+    예전에는 HTTP 실패·예외를 출력만 하고 반환해, 호출부가 실패를 성공으로 세고
+    그 출처 URL을 '이번 실행 게시분'에 넣었다(Codex 검수 2026-12-13)."""
+    hold = news_data.get('hold_reasons') or []
+    status = "draft" if hold else "publish"
+    print(f"--- 포스팅 시도({'보류·임시저장' if hold else '공개'}): {news_data['title']} ---")
     auth = HTTPBasicAuth(WP_USERNAME, WP_APP_PASSWORD)
     
     target_image = None
@@ -1849,6 +2191,13 @@ def post_to_wordpress(news_data, original_news_list):
 
     # 본문 내용 가져오기
     content_body = news_data.get('content', '내용 없음')
+    if hold:
+        # 검토자가 편집 화면에서 바로 볼 수 있게 보류 사유를 본문 맨 위에 남긴다.
+        #  공개 전에 이 단락을 지우고 발행하면 된다.
+        notes = "".join(f"<li>{html.escape(r.lstrip('- '))}</li>" for r in hold)
+        content_body = (f"<div class='hold-notice'><p><strong>[게시 보류 — 공개 전 삭제]</strong> "
+                        f"자동 검사가 아래 사유로 공개를 보류했습니다.</p><ul>{notes}</ul></div>"
+                        + content_body)
 
     # 전략 A1: 이미지를 직접 업로드하여 특성 이미지로 설정 (가장 안정적)
     media_id = None
@@ -1865,18 +2214,22 @@ def post_to_wordpress(news_data, original_news_list):
     payload = {
         "title": news_data['title'],
         "content": content_body,
-        "status": "publish",
+        "status": status,
         "categories": [21], # 'News' 카테고리 ID 21 고정
         "tags": tag_ids,
         "featured_media": media_id
     }
-    
+
     try:
         res = session.post(f"{WP_SITE_URL}/wp-json/wp/v2/posts", auth=auth, json=payload, timeout=30, verify=False)
         if res.status_code in [200, 201]:
-            print(f"발행 성공! (확인: {res.json().get('link')})")
-        else: print(f"발행 실패: {res.status_code} - {res.text}")
-    except Exception as e: print(f"포스팅 예외: {e}")
+            label = "임시저장 성공(보류)" if hold else "발행 성공!"
+            print(f"{label} (확인: {res.json().get('link')})")
+            return status
+        print(f"발행 실패: {res.status_code} - {res.text[:300]}")
+    except Exception as e:
+        print(f"포스팅 예외: {e}")
+    return None
 
 def save_selected_news_to_json(selected_news):
     """선정된 뉴스 결과를 JSON 파일로 저장하여 다른 에이전트가 활용할 수 있도록 합니다."""
@@ -1903,14 +2256,20 @@ def main():
         print("필수 환경 변수 누락")
         sys.exit(1)
     init_session()
-    
-    recent_titles, recent_urls = get_recent_posts_info()
+
+    # 최근 EVENT_DEDUP_DAYS일 게시물(보류 글 포함)을 한 번만 조회해 두 창으로 나눠 쓴다.
+    #  - 3일: slug 토큰 필터(get_rss_news)와 선정 프롬프트
+    #  - 7일: 출처 URL 완전일치 차단과 사건 단위 중복 판정
+    recent_posts = get_recent_posts(EVENT_DEDUP_DAYS)
+    recent_titles, recent_urls = get_recent_posts_info(recent_posts)
+    all_recent_urls = set().union(*(p["urls"] for p in recent_posts)) if recent_posts else set()
     news_list = get_rss_news(recent_urls)
 
     # [1차 방어] 이미 게시된 출처 URL을 가진 후보를 AI 분석 전에 사전 제거
-    if recent_urls:
+    #  URL 완전일치는 오탐이 없으므로 7일 창 전체를 쓴다.
+    if all_recent_urls:
         before = len(news_list)
-        news_list = [n for n in news_list if normalize_url(n.get('link')) not in recent_urls]
+        news_list = [n for n in news_list if normalize_url(n.get('link')) not in all_recent_urls]
         removed = before - len(news_list)
         if removed:
             print(f"  -> 이미 게시된 기사 {removed}개를 후보에서 사전 제외했습니다.")
@@ -1936,12 +2295,16 @@ def main():
     #  - recent_urls: 과거(교차일) 중복 차단
     #  - posted_this_run: 같은 실행 배치 내에서 AI가 동일 기사를 중복 선정한 경우 차단
     posted_this_run = set()
+    # 사건 중복 판정 대상: 최근 7일 게시물(보류 포함) + 이번 실행에서 올린 글
+    #  (같은 날 같은 사건이 두 번 실린 사례가 있었다: 12-04 Perplexity, 12-01 Anthropic)
+    recent_events = [{"title": p["title"], "lead": p["lead"]} for p in recent_posts]
     dup_skipped = 0
     post_ok = 0
+    post_held = 0
     post_fail = 0
     for news in selected_news:
         norm = normalize_url(news.get('source_url'))
-        if norm and norm in recent_urls:
+        if norm and norm in all_recent_urls:
             print(f"  -> [중복 건너뜀] 이미 게시된 기사: {news.get('title')}")
             dup_skipped += 1
             continue
@@ -1949,10 +2312,28 @@ def main():
             print(f"  -> [중복 건너뜀] 이번 실행에서 중복 선정된 기사: {news.get('title')}")
             dup_skipped += 1
             continue
+        dup_idx, new_facts, why = _find_duplicate_event(news, recent_events)
+        if dup_idx >= 0 and not new_facts:
+            print(f"  -> [사건 중복 건너뜀] {news.get('title')} ≒ {recent_events[dup_idx]['title']} ({why})")
+            _stat('dup_event_post')
+            dup_skipped += 1
+            continue
+        if dup_idx >= 0:
+            print(f"  -> [후속 보도 허용] {news.get('title')} ← {recent_events[dup_idx]['title']} ({why})")
         try:
-            post_to_wordpress(news, news_list)
+            result = post_to_wordpress(news, news_list)
+            if not result:
+                post_fail += 1
+                continue
             if norm:
                 posted_this_run.add(norm)
+            recent_events.append({"title": news.get('title', ''),
+                                  "lead": _article_lead(str(news.get('content', '')))})
+            if result == "draft":
+                post_held += 1
+                _stat('posted_draft')
+                time.sleep(5)
+                continue
             post_ok += 1
             _stat('posted')
             _stat('topic_' + classify_topic(news.get('title', '')))
@@ -1970,15 +2351,19 @@ def main():
         f"[요약] 선정 목표 10 → 생성 성공 {generated} "
         f"(생성 단계 드롭 {10 - generated}) → 중복 탈락 {dup_skipped} → "
         f"게시 성공 {post_ok}"
+        + (f", 보류(임시저장) {post_held}" if post_held else "")
         + (f", 게시 실패 {post_fail}" if post_fail else "")
     )
     _stat('dup_posted', dup_skipped)
     print_run_metrics()
 
-    # 한 건도 올리지 못했다면 success로 끝내지 않는다. 뉴스가 없는 날과
+    # 한 건도 공개하지 못했다면 success로 끝내지 않는다. 뉴스가 없는 날과
     # 파이프라인이 깨진 날을 워크플로 결과만으로 구분할 수 있어야 한다.
+    #  전부 보류된 날도 독자에게 나간 글이 없으므로 실패로 알려 사람이 보게 한다.
     if post_ok == 0:
-        print("게시 성공 0건 → 실패로 종료합니다.")
+        print("공개 게시 0건"
+              + (f"(보류 {post_held}건은 워드프레스 임시글에서 검토 필요)" if post_held else "")
+              + " → 실패로 종료합니다.")
         sys.exit(1)
 
 if __name__ == "__main__":

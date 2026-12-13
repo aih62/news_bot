@@ -32,3 +32,6 @@ market_status_data.csv
 .idea/
 .gemini/
 antigravity-awesome-skills/
+
+# Analysis and review outputs (post text and source articles)
+.review/

@@ -426,9 +426,11 @@ def update_wordpress_briefing_page(links):
     except Exception as e:
         print(f"-> 워드프레스 브리핑 페이지 업데이트 중 오류: {e}")
 
-async def main():
+async def main(posts_data=None):
     # 1. 워드프레스에서 오늘자 뉴스 내용 추출 (본문 텍스트 포함)
-    posts_data = get_today_posts_content()
+    #    run_podcast_local.py처럼 호출 측이 이미 가져왔으면 그 결과를 그대로 쓴다.
+    if posts_data is None:
+        posts_data = get_today_posts_content()
     if not posts_data:
         # 전날 글로 팟캐스트를 만들어 같은 내용이 날짜만 바꿔 다시 올라가는 것을 막는다.
         print(f"[건너뜀] 당일({get_kst_today()}) 게시 글이 없어 "
